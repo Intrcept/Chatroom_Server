@@ -33,7 +33,7 @@ In another terminal, connect with OpenSSL and trust the self-signed
 certificate for this test:
 
 ```sh
-openssl s_client -connect 127.0.0.1:3500 -servername localhost -CAfile cert.pem -verify_return_error -crlf
+openssl s_client -connect 127.0.0.1:3500 -servername localhost -CAfile cert.pem
 ```
 
 After the TLS handshake succeeds, enter chat commands, each followed by Enter:
