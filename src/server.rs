@@ -1,15 +1,20 @@
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
 
-// start with cargo run --bin chatroom_server
+// Generate cert.pem and key.pem with the OpenSSL command in README.md.
 
 const ADDRESS: &str = "0.0.0.0:3500";
 const MAX_LINE_BYTES: usize = 8192;
 
-type SharedWriter = Arc<Mutex<TcpStream>>;
+type SharedWriter = mpsc::UnboundedSender<Vec<u8>>;
 
 #[derive(Default)]
 struct Room {
@@ -33,53 +38,95 @@ enum Command<'a> {
     Invalid,
 }
 
-fn main() -> io::Result<()> {
-    let listener = TcpListener::bind(ADDRESS)?;
-    println!("Chatroom server listening on {ADDRESS}");
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let acceptor = load_tls_acceptor()?;
+    let listener = TcpListener::bind(ADDRESS).await?;
+    println!("TLS chatroom server listening on {ADDRESS}");
     let room = Arc::new(Mutex::new(Room::default()));
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let address = match stream.peer_addr() {
-                    Ok(address) => address,
-                    Err(error) => {
-                        eprintln!("Could not determine client address: {error}");
-                        continue;
-                    }
-                };
-                println!("Client connected: {address}");
-
-                let client_room = Arc::clone(&room);
-                thread::spawn(move || handle_client(stream, address, client_room));
+    loop {
+        let (stream, address) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("Could not accept client connection: {error}");
+                continue;
             }
-            Err(error) => eprintln!("Could not accept client connection: {error}"),
-        }
-    }
+        };
+        println!("Client connected: {address}");
 
-    Ok(())
+        let client_room = Arc::clone(&room);
+        let client_acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            match client_acceptor.accept(stream).await {
+                Ok(stream) => handle_client(stream, address, client_room).await,
+                Err(error) => eprintln!("{address}: TLS handshake failed: {error}"),
+            }
+        });
+    }
 }
 
-fn handle_client(stream: TcpStream, address: SocketAddr, room: Arc<Mutex<Room>>) {
-    let writer = match stream.try_clone() {
-        Ok(stream) => Arc::new(Mutex::new(stream)),
-        Err(error) => {
-            eprintln!("{address}: could not clone client stream: {error}");
-            return;
+fn load_tls_acceptor() -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    let mut certificate_file = BufReader::new(File::open("cert.pem")?);
+    let certificates =
+        rustls_pemfile::certs(&mut certificate_file).collect::<Result<Vec<_>, _>>()?;
+    if certificates.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cert.pem contains no certificates",
+        )
+        .into());
+    }
+
+    let mut key_file = BufReader::new(File::open("key.pem")?);
+    let private_key = rustls_pemfile::private_key(&mut key_file)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "key.pem contains no private key",
+        )
+    })?;
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certificates, private_key)?;
+
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+async fn handle_client(
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+    address: SocketAddr,
+    room: Arc<Mutex<Room>>,
+) {
+    let (reader, mut tls_writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(reader);
+    let (writer, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (writer_failed, mut writer_failed_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        while let Some(line) = outgoing.recv().await {
+            if let Err(error) = tls_writer.write_all(&line).await {
+                eprintln!("Could not write to {address}: {error}");
+                let _ = writer_failed.send(());
+                return;
+            }
         }
-    };
-    let mut reader = BufReader::new(stream);
+    });
+
     let mut username = None;
 
     loop {
-        match read_protocol_line(&mut reader) {
+        let line = tokio::select! {
+            result = read_protocol_line(&mut reader) => result,
+            _ = &mut writer_failed_rx => break,
+        };
+        match line {
             Ok(ReadLine::Complete(mut bytes)) => {
                 bytes.truncate(bytes.len() - 2);
                 let text = String::from_utf8_lossy(&bytes);
                 println!("{address} -> {text}\r");
 
+                let mut room = room.lock().unwrap();
                 let keep_connection = match std::str::from_utf8(&bytes) {
-                    Ok(line) => handle_command(line, &mut username, &writer, &room),
+                    Ok(line) => handle_command(line, &mut username, &writer, &mut room),
                     Err(_) => send_status(&writer, 500),
                 };
                 if !keep_connection {
@@ -103,11 +150,11 @@ fn handle_client(stream: TcpStream, address: SocketAddr, room: Arc<Mutex<Room>>)
     remove_client(&mut username, &room);
 }
 
-fn read_protocol_line<R: BufRead>(reader: &mut R) -> io::Result<ReadLine> {
+async fn read_protocol_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<ReadLine> {
     let mut line = Vec::new();
 
     loop {
-        let available = reader.fill_buf()?;
+        let available = reader.fill_buf().await?;
         if available.is_empty() {
             return Ok(ReadLine::Closed);
         }
@@ -176,10 +223,8 @@ fn handle_command(
     line: &str,
     username: &mut Option<String>,
     writer: &SharedWriter,
-    room: &Arc<Mutex<Room>>,
+    room: &mut Room,
 ) -> bool {
-    let mut room = room.lock().unwrap();
-
     match parse_command(line) {
         Command::Join(requested_username) => {
             if username.is_some() {
@@ -200,17 +245,17 @@ fn handle_command(
 
             let requested_username = requested_username.to_owned();
             room.members
-                .insert(requested_username.clone(), Arc::clone(writer));
+                .insert(requested_username.clone(), writer.clone());
             *username = Some(requested_username.clone());
-            print_members(&room);
-            broadcast(&room, format!("JOINED {requested_username}\r\n").as_bytes());
+            print_members(room);
+            broadcast(room, format!("JOINED {requested_username}\r\n").as_bytes());
             send_status(writer, 100)
         }
         Command::Exit => {
             if let Some(leaving_username) = username.take() {
                 room.members.remove(&leaving_username);
-                broadcast(&room, format!("LEFT {leaving_username}\r\n").as_bytes());
-                print_members(&room);
+                broadcast(room, format!("LEFT {leaving_username}\r\n").as_bytes());
+                print_members(room);
             }
             send_status(writer, 200);
             false
@@ -226,7 +271,7 @@ fn handle_command(
                 return send_status(writer, 301);
             }
 
-            broadcast(&room, format!("PUBLIC {sender} {message}\r\n").as_bytes());
+            broadcast(room, format!("PUBLIC {sender} {message}\r\n").as_bytes());
             send_status(writer, 300)
         }
         Command::Private { recipient, message } => {
@@ -267,16 +312,10 @@ fn send_status(writer: &SharedWriter, status: u16) -> bool {
 }
 
 fn write_line(writer: &SharedWriter, line: &[u8]) -> bool {
-    match writer.lock() {
-        Ok(mut stream) => match stream.write_all(line) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("Could not write to client: {error}");
-                false
-            }
-        },
+    match writer.send(line.to_vec()) {
+        Ok(()) => true,
         Err(error) => {
-            eprintln!("Client writer lock was poisoned: {error}");
+            eprintln!("Could not queue message for client: {error:?}");
             false
         }
     }
@@ -344,33 +383,33 @@ mod tests {
         assert!(!valid_username("Åda"));
     }
 
-    #[test]
-    fn reads_crlf_lines_without_treating_bare_line_feeds_as_delimiters() {
-        let mut reader = Cursor::new(b"PUBLIC a\nb\r\nEXIT\r\n");
+    #[tokio::test]
+    async fn reads_crlf_lines_without_treating_bare_line_feeds_as_delimiters() {
+        let mut reader = tokio::io::BufReader::new(Cursor::new(b"PUBLIC a\nb\r\nEXIT\r\n"));
 
         assert!(matches!(
-            read_protocol_line(&mut reader).unwrap(),
+            read_protocol_line(&mut reader).await.unwrap(),
             ReadLine::Complete(line) if line == b"PUBLIC a\nb\r\n"
         ));
         assert!(matches!(
-            read_protocol_line(&mut reader).unwrap(),
+            read_protocol_line(&mut reader).await.unwrap(),
             ReadLine::Complete(line) if line == b"EXIT\r\n"
         ));
     }
 
-    #[test]
-    fn enforces_the_line_limit_including_the_crlf_terminator() {
+    #[tokio::test]
+    async fn enforces_the_line_limit_including_the_crlf_terminator() {
         let mut legal_line = vec![b'x'; MAX_LINE_BYTES - 2];
         legal_line.extend_from_slice(b"\r\n");
-        let mut reader = Cursor::new(legal_line.clone());
+        let mut reader = tokio::io::BufReader::new(Cursor::new(legal_line.clone()));
         assert!(matches!(
-            read_protocol_line(&mut reader).unwrap(),
+            read_protocol_line(&mut reader).await.unwrap(),
             ReadLine::Complete(line) if line.len() == MAX_LINE_BYTES
         ));
 
-        let mut reader = Cursor::new(vec![b'x'; MAX_LINE_BYTES]);
+        let mut reader = tokio::io::BufReader::new(Cursor::new(vec![b'x'; MAX_LINE_BYTES]));
         assert!(matches!(
-            read_protocol_line(&mut reader).unwrap(),
+            read_protocol_line(&mut reader).await.unwrap(),
             ReadLine::TooLong(line) if line.len() == MAX_LINE_BYTES
         ));
     }

@@ -8,3 +8,6 @@ name = "chatroom_server"
 path = "src/server.rs"
 
 [dependencies]
+rustls-pemfile = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync"] }
+tokio-rustls = "0.26"
